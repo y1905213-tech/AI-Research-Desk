@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     app_version: str = "0.2.0"
     environment: str = "development"
     database_url: str = "postgresql+psycopg://researchdesk:researchdesk@localhost:5432/researchdesk"
-    api_cors_origins: str = "http://localhost:5173"
+    api_cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     fixture_mode: bool = True
     auto_create_schema: bool = False
     log_level: str = "INFO"

@@ -44,7 +44,7 @@ Acceptance: auth-disabled local demo works; auth-enabled requests without a key 
 
 ## Remaining operator work
 
-1. Install/start PostgreSQL and run `alembic upgrade head`; Docker is not installed in the current environment, so a live PostgreSQL connection was not verified here.
+1. Completed locally: PostgreSQL is installed, the `researchdesk` database is initialized, and `alembic upgrade head` has been verified against the running database. Production still needs managed PostgreSQL, backups, monitoring, and a restore drill.
 2. Configure and contract-test an approved filing/news feed and an approved LLM provider. Do not enable live research mode until both are verified.
 3. Review yfinance and Upstox terms, exchange entitlements, rate limits, retention, and production data licensing.
 4. Add deployment rate limiting, TLS, managed secrets, backups, metrics/tracing, and CI security/dependency scanning before production exposure.

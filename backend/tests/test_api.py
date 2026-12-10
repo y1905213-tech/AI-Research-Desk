@@ -39,6 +39,14 @@ def test_invalid_horizon_is_rejected_by_request_validation(client: TestClient) -
     assert response.json()["error"]["code"] == "REQUEST_VALIDATION_ERROR"
 
 
+def test_model_validation_errors_return_json_serializable_details(client: TestClient) -> None:
+    response = client.post("/api/research", json={"question": "missing stock symbol"})
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "REQUEST_VALIDATION_ERROR"
+    assert error["details"][0]["ctx"]["error"] == "stock_symbol is required"
+
+
 def test_research_creation_status_debate_and_citations(client: TestClient) -> None:
     created = client.post("/api/research", json={"stock_symbol": "RELIANCE", "benchmark": "NIFTY_50", "horizon_days": 90, "research_config": {"language": "simple"}, "idempotency_key": "research-test-1"})
     assert created.status_code == 202

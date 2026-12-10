@@ -68,7 +68,16 @@ async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    return JSONResponse(status_code=422, content=error_body(request, "REQUEST_VALIDATION_ERROR", "The request did not pass validation.", exc.errors()))
+    # Pydantic can place exception objects (for example, the ValueError raised
+    # by a model validator) inside ``ctx``.  JSONResponse cannot serialize
+    # those objects, which would mask a client error as an unrelated 500.
+    details = []
+    for error in exc.errors():
+        normalized = dict(error)
+        if isinstance(normalized.get("ctx"), dict):
+            normalized["ctx"] = {key: str(value) for key, value in normalized["ctx"].items()}
+        details.append(normalized)
+    return JSONResponse(status_code=422, content=error_body(request, "REQUEST_VALIDATION_ERROR", "The request did not pass validation.", details))
 
 
 @app.exception_handler(HTTPException)

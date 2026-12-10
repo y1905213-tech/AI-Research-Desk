@@ -29,7 +29,7 @@ alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Start the local PostgreSQL service first with `docker compose up -d postgres`, or point `DATABASE_URL` at an existing PostgreSQL instance. The application intentionally does not create production tables automatically; Alembic owns schema changes.
+Start the local PostgreSQL service first with `docker compose up -d postgres`, use the included Windows runtime below, or point `DATABASE_URL` at an existing PostgreSQL instance. The application intentionally does not create production tables automatically; Alembic owns schema changes.
 
 If Docker is not installed, the included local runtime can be started with:
 
@@ -135,4 +135,4 @@ The backend test suite covers PostgreSQL-compatible connection/session wiring th
 - Tests use in-memory SQLite only for isolation; runtime configuration defaults to PostgreSQL.
 - Agent outputs are deterministic fixture outputs, not live model calls.
 - Mock research stores fixture-only source/citation records and deliberately withholds a real forecast.
-- A live PostgreSQL connection was not exercised in this environment because Docker/PostgreSQL was unavailable; run `docker compose up -d postgres` followed by `alembic upgrade head` before starting the backend on a machine with Docker.
+- The local PostgreSQL runtime and Alembic migrations have been exercised successfully on Windows. Production deployments still require managed PostgreSQL, backups, monitoring, and a restore drill.

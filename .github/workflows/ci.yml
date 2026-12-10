@@ -22,9 +22,9 @@ jobs:
       - name: Validate Alembic migrations offline
         run: alembic upgrade head --sql >/dev/null
       - name: Audit Python dependencies
-        # The application itself is installed editable and is not published on
-        # PyPI. Audit its third-party dependencies, but skip that local package.
-        run: python -m pip install pip-audit && pip-audit --progress-spinner off --skip-editable
+        # Audit the dependencies declared by pyproject.toml. The application
+        # itself is local and is intentionally not published on PyPI.
+        run: python -m pip install pip-audit && pip-audit . --progress-spinner off
 
   frontend:
     runs-on: ubuntu-latest

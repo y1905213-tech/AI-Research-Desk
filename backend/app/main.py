@@ -4,29 +4,72 @@ import hashlib
 import logging
 import math
 from contextlib import asynccontextmanager
+from collections import defaultdict, deque
 from datetime import datetime, timezone
+from threading import Lock
+from time import monotonic
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from .db import SessionLocal, get_db, init_db, verify_database_connection
 from .errors import AppError
 from .logging_config import RequestLoggingMiddleware, configure_logging
-from .models import AgentMessage, Claim, Citation, Company, EvidencePassage, Forecast, ForecastAuditEvent, ForecastOutcome, Instrument, MarketObservation, Portfolio, PortfolioPosition, PortfolioTransaction, ResearchRun, ResearchRunSource, ShockTest, ShockTestResult, SourceDocument
+from .metrics import metrics
+from .models import AgentMessage, Claim, Citation, Company, EvidencePassage, Forecast, ForecastAuditEvent, ForecastOutcome, Instrument, MarketObservation, Portfolio, PortfolioPosition, PortfolioTransaction, ResearchRun, ResearchRunSource, ShockTest, ShockTestResult, SourceDocument, allow_forecast_resolution_update
 from .schemas import ClaimOut, CitationOut, CompanyOut, DebateMessageOut, EvidencePassageOut, ForecastCreate, ForecastOut, ForecastResolve, MarketSnapshotResponse, OrderOut, OrderRequest, PortfolioCreate, PortfolioOut, PriceResponse, ResearchCreate, ResearchReportOut, ResearchRunOut, SearchResponse, ShockTestCreate, ShockTestOut, SourceDocumentOut
 from .market_data import MarketDataError, ProviderNotConfiguredError, ProviderRateLimitError, market_data_service, normalize_timestamp
 from .evidence import EvidenceError, evidence_collection_service
 from .services import complete_shock, company_to_dict, evaluate_order, forecast_to_dict, market_provider as service_market_provider, passage_to_dict, portfolio_view, research_job_service, research_orchestrator, run_to_dict, seed_db, source_to_dict
 from .auth import get_current_user
 from .settings import get_settings
+from .security import SecurityHeadersMiddleware, client_ip
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
+
+
+class InProcessRateLimitMiddleware(BaseHTTPMiddleware):
+    """Small per-process guardrail for deployments behind a gateway.
+
+    The nginx/gateway limit remains the distributed boundary; this application
+    limit protects a single worker when the gateway is bypassed in development
+    or misconfigured in production.
+    """
+
+    def __init__(self, app: Any, limit: int = 240, window_seconds: int = 60):
+        super().__init__(app)
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._requests: defaultdict[str, deque[float]] = defaultdict(deque)
+        self._lock = Lock()
+
+    async def dispatch(self, request: Request, call_next: Any) -> JSONResponse:
+        if request.method == "OPTIONS" or request.url.path.endswith("/health/live"):
+            return await call_next(request)
+        key = client_ip(request)
+        now = monotonic()
+        with self._lock:
+            bucket = self._requests[key]
+            while bucket and now - bucket[0] >= self.window_seconds:
+                bucket.popleft()
+            if len(bucket) >= self.limit:
+                metrics.inc("http.rate_limited")
+                retry_after = max(1, int(self.window_seconds - (now - bucket[0])))
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={"error": {"code": "RATE_LIMITED", "message": "Too many requests. Retry after the stated interval."}},
+                )
+            bucket.append(now)
+        return await call_next(request)
 
 
 @asynccontextmanager
@@ -43,7 +86,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestLoggingMiddleware)
+app.add_middleware(InProcessRateLimitMiddleware, limit=settings.rate_limit_per_minute)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=False, allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "X-API-Key"])
 api = APIRouter(prefix="/api")
 v1 = APIRouter(prefix="/api/v1")
@@ -184,6 +229,8 @@ def market_error(exc: MarketDataError, provider_name: str | None = None) -> AppE
 
 
 def create_research_run(payload: ResearchCreate, background_tasks: BackgroundTasks, db: Session, owner_user_id: str = "local-user") -> dict[str, Any]:
+    if payload.mode == "fixture" and not settings.fixture_mode:
+        raise AppError("FIXTURE_MODE_DISABLED", "Synthetic fixture research is disabled in this environment.", 503, {"environment": settings.environment})
     instrument = find_instrument(db, payload.normalized_symbol)
     if instrument is None:
         raise AppError("INVALID_SYMBOL", f"Unsupported stock symbol: {payload.normalized_symbol}", 422)
@@ -215,6 +262,27 @@ def openapi_version() -> dict[str, str]:
 def health() -> dict[str, Any]:
     verify_database_connection()
     return {"status": "ok", "service": settings.app_name, "version": settings.app_version, "database": "connected", "fixture_mode": settings.fixture_mode}
+
+
+@api.get("/health/live")
+@v1.get("/health/live")
+def health_live() -> dict[str, Any]:
+    """Liveness probe: confirms the process is running without requiring the database."""
+
+    return {"status": "ok", "service": settings.app_name, "version": settings.app_version}
+
+
+@api.get("/health/ready", response_model=None)
+@v1.get("/health/ready", response_model=None)
+def health_ready() -> JSONResponse | dict[str, Any]:
+    """Readiness probe: confirms the process can reach its configured database."""
+
+    try:
+        verify_database_connection()
+    except Exception:
+        logger.exception("readiness_check_failed")
+        return JSONResponse(status_code=503, content={"status": "not_ready", "service": settings.app_name, "version": settings.app_version, "database": "unavailable"})
+    return {"status": "ok", "service": settings.app_name, "version": settings.app_version, "fixture_mode": settings.fixture_mode, "database": "ready"}
 
 
 @api.get("/companies", response_model=SearchResponse)
@@ -456,6 +524,20 @@ def forecast_evaluation_summary(db: Session = Depends(get_db), current_user: str
     }
 
 
+@api.get("/metrics")
+@v1.get("/metrics")
+def metrics_snapshot(current_user: str = Depends(get_current_user)) -> dict[str, Any]:
+    """Return safe process-local operational counters for the local demo.
+
+    A production deployment should scrape a shared Prometheus/OpenTelemetry
+    boundary instead of treating this response as a distributed counter.
+    """
+
+    if not settings.metrics_enabled:
+        raise AppError("METRICS_DISABLED", "Operational metrics are disabled.", 404)
+    return {"service": settings.app_name, "scope": "process", "metrics": metrics.snapshot()}
+
+
 @api.get("/forecasts/{forecast_id}", response_model=ForecastOut)
 @v1.get("/forecasts/{forecast_id}", response_model=ForecastOut)
 def get_forecast(forecast_id: str, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)) -> dict[str, Any]:
@@ -482,11 +564,12 @@ def resolve_forecast(forecast_id: str, payload: ForecastResolve, db: Session = D
     brier_score = (probability - outcome_value) ** 2 if outcome_value is not None else None
     log_loss = (-(outcome_value * math.log(probability) + (1 - outcome_value) * math.log(1 - probability))) if outcome_value is not None else None
     outcome = ForecastOutcome(forecast_id=forecast.id, outcome=payload.outcome, stock_observation_json=payload.stock_observation, benchmark_observation_json=payload.benchmark_observation, resolution_method_version=payload.resolution_method_version, resolved_at=resolved_at, brier_score=brier_score, log_loss=log_loss)
-    forecast.resolution_status = "cancelled" if payload.outcome == "cancelled" else "resolved"
     audit_payload = {"forecast_id": forecast.id, "original_probability": forecast.original_probability, "original_benchmark": forecast.original_benchmark, "original_horizon_days": forecast.original_horizon_days, "original_target_event": forecast.original_target_event, "original_content_hash": forecast.original_content_hash, "outcome": payload.model_dump(mode="json"), "brier_score": brier_score, "log_loss": log_loss}
-    db.add(outcome)
-    db.add(ForecastAuditEvent(forecast_id=forecast.id, event_type="resolved", payload_json=audit_payload, content_hash=f"sha256:{hashlib.sha256(str(audit_payload).encode()).hexdigest()}"))
-    db.commit()
+    with allow_forecast_resolution_update():
+        forecast.resolution_status = "cancelled" if payload.outcome == "cancelled" else "resolved"
+        db.add(outcome)
+        db.add(ForecastAuditEvent(forecast_id=forecast.id, event_type="resolved", payload_json=audit_payload, content_hash=f"sha256:{hashlib.sha256(str(audit_payload).encode()).hexdigest()}"))
+        db.commit()
     db.refresh(forecast)
     return forecast_payload(db, forecast)
 
@@ -524,11 +607,26 @@ def preview_order(portfolio_id: str, payload: OrderRequest, db: Session = Depend
 @api.post("/portfolios/{portfolio_id}/orders", response_model=OrderOut, status_code=201)
 @v1.post("/portfolios/{portfolio_id}/orders", response_model=OrderOut, status_code=201)
 def create_order(portfolio_id: str, payload: OrderRequest, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)) -> dict[str, Any]:
-    portfolio = owned_portfolio(db, portfolio_id, current_user)
+    owned_portfolio(db, portfolio_id, current_user)
+    # PostgreSQL takes a row lock here so two fills cannot both pass the same
+    # cash, concentration, or turnover checks. SQLite remains compatible for
+    # unit tests while production gets the serialized decision boundary.
+    portfolio = db.scalar(select(Portfolio).where(Portfolio.id == portfolio_id).with_for_update())
+    if portfolio is None:
+        raise AppError("PORTFOLIO_NOT_FOUND", "Portfolio not found.", 404)
     risk = evaluate_order(db, portfolio, payload.instrument_id, payload.side, payload.quantity)
     if not risk["allowed"]:
         raise AppError(risk["rule_id"] or "RISK_RULE_FAILED", risk["message"], 409, risk)
-    transaction = PortfolioTransaction(portfolio_id=portfolio_id, instrument_id=payload.instrument_id, transaction_type="simulated_order", side=payload.side, quantity=payload.quantity, price=risk["price_snapshot"], notional=risk["estimated_notional"], metadata_json={"risk": risk})
+    transaction = PortfolioTransaction(
+        portfolio_id=portfolio_id,
+        instrument_id=payload.instrument_id,
+        transaction_type="simulated_order",
+        side=payload.side,
+        quantity=payload.quantity,
+        price=risk["price_snapshot"],
+        notional=risk["estimated_notional"],
+        metadata_json={"risk": jsonable_encoder(risk)},
+    )
     db.add(transaction)
     position = db.scalar(select(PortfolioPosition).where(PortfolioPosition.portfolio_id == portfolio_id, PortfolioPosition.instrument_id == payload.instrument_id))
     if payload.side == "buy":
@@ -553,14 +651,36 @@ def create_order(portfolio_id: str, payload: OrderRequest, db: Session = Depends
 @api.post("/shock-tests", response_model=ShockTestOut, status_code=201)
 @v1.post("/shock-tests", response_model=ShockTestOut, status_code=201)
 def create_shock_test(payload: ShockTestCreate, db: Session = Depends(get_db), current_user: str = Depends(get_current_user)) -> dict[str, Any]:
-    test = ShockTest(owner_user_id=current_user, scenario_type=payload.scenario_type, fixture_id=payload.fixture_id or f"{payload.scenario_type}-fixture-001", data_cutoff=payload.data_cutoff or now_utc(), status="completed", pass_status=True)
-    result = complete_shock(test)
+    test = ShockTest(owner_user_id=current_user, scenario_type=payload.scenario_type, fixture_id=payload.fixture_id or f"{payload.scenario_type}-fixture-001", data_cutoff=payload.data_cutoff or now_utc(), status="queued", pass_status=None)
     db.add(test)
-    db.flush()
+    db.commit()
+    db.refresh(test)
+    test.status = "running"
+    db.commit()
+    result: dict[str, Any]
+    try:
+        result = complete_shock(db, test)
+        checks = result.get("checks", {})
+        test.status = "completed"
+        test.pass_status = bool(checks) and all(value is True for value in checks.values())
+    except Exception:
+        logger.exception("shock_test_failed test_id=%s scenario=%s", test.id, test.scenario_type)
+        db.rollback()
+        test = db.get(ShockTest, test.id)
+        if test is None:
+            raise
+        test.status = "failed"
+        test.pass_status = False
+        result = {
+            "scenario_version": "shock-pipeline-v2",
+            "checks": {},
+            "automatic_portfolio_action": False,
+            "error_code": "SHOCK_EXECUTION_FAILED",
+            "message": "The scenario could not complete through the research pipeline.",
+        }
     for key, value in result.items():
-        db.add(ShockTestResult(shock_test_id=test.id, check_name=key, passed=value is not False, result_json={"value": value}))
-    checks = result.get("checks", {})
-    test.pass_status = bool(checks) and all(value is True for value in checks.values())
+        passed = value if isinstance(value, bool) else (all(value.values()) if key == "checks" and isinstance(value, dict) and value else value is not False)
+        db.add(ShockTestResult(shock_test_id=test.id, check_name=key, passed=bool(passed), result_json={"value": value}))
     db.commit()
     db.refresh(test)
     return {"test_id": test.id, "scenario_type": test.scenario_type, "fixture_id": test.fixture_id, "data_cutoff": test.data_cutoff, "status": test.status, "pass_status": test.pass_status, "result": result, "created_at": test.created_at}

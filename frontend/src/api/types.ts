@@ -127,9 +127,11 @@ export const ReportSchema = z.object({
   data_quality: z.string(),
   limitations: z.array(z.string()),
   agents: z.array(z.record(z.string(), z.unknown())),
+  debate: z.array(z.record(z.string(), z.unknown())).default([]),
   judge: z.record(z.string(), z.unknown()),
   claims: z.array(ClaimSchema),
   citations: z.array(SourceSchema),
+  citation_receipts: z.array(z.record(z.string(), z.unknown())).default([]),
   structured_research: z.record(z.string(), z.unknown()).optional(),
   forecast: ForecastSchema.nullable().optional(),
 });
@@ -197,3 +199,25 @@ export const ShockSchema = z.object({
   created_at: z.string(),
 });
 export type ShockTest = z.infer<typeof ShockSchema>;
+
+export const ForecastEvaluationSchema = z.object({
+  resolved_count: z.number(),
+  scored_count: z.number(),
+  mean_brier_score: z.number().nullable(),
+  mean_log_loss: z.number().nullable(),
+  method: z.string(),
+});
+export type ForecastEvaluation = z.infer<typeof ForecastEvaluationSchema>;
+
+export const ProviderHealthSchema = z.object({
+  providers: z.array(z.object({
+    name: z.string(),
+    type: z.string(),
+    mode: z.string(),
+    status: z.string(),
+    configured: z.boolean(),
+    verified: z.boolean(),
+    message: z.string(),
+  })),
+});
+export type ProviderHealth = z.infer<typeof ProviderHealthSchema>;

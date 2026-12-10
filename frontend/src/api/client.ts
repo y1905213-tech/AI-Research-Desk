@@ -22,6 +22,10 @@ import {
   EvidencePassage,
   EvidencePassageSchema,
   SourceSchema,
+  ForecastEvaluation,
+  ForecastEvaluationSchema,
+  ProviderHealth,
+  ProviderHealthSchema,
 } from "./types";
 
 const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? "/api/v1").replace(/\/$/, "");
@@ -29,12 +33,16 @@ const baseUrl = (import.meta.env.VITE_API_BASE_URL ?? "/api/v1").replace(/\/$/, 
 export class ApiError extends Error {
   status: number;
   code: string;
+  requestId?: string;
+  details?: unknown;
 
-  constructor(message: string, status: number, code = "API_ERROR") {
+  constructor(message: string, status: number, code = "API_ERROR", requestId?: string, details?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
+    this.details = details;
   }
 }
 
@@ -49,15 +57,16 @@ async function request<T>(path: string, schema: z.ZodType<T>, init?: RequestInit
     });
     const body: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      const error = body as { error?: { code?: string; message?: string }; detail?: { code?: string; message?: string } | string } | null;
+      const error = body as { error?: { code?: string; message?: string; request_id?: string; details?: unknown }; detail?: { code?: string; message?: string; request_id?: string; details?: unknown } | string } | null;
       const structured = error?.error ?? (typeof error?.detail === "object" ? error.detail : undefined);
       const detail = structured?.message ?? (typeof error?.detail === "string" ? error.detail : undefined);
       const code = structured?.code;
-      throw new ApiError(detail || `Request failed with status ${response.status}`, response.status, code);
+      const requestId = structured?.request_id ?? response.headers.get("X-Request-ID") ?? undefined;
+      throw new ApiError(detail || `Request failed with status ${response.status}`, response.status, code, requestId, structured?.details);
     }
     const parsed = schema.safeParse(body);
     if (!parsed.success) {
-      throw new ApiError("The server returned an invalid response.", response.status, "INVALID_API_RESPONSE");
+      throw new ApiError("The server returned an invalid response. The backend contract did not match the frontend schema.", response.status, "INVALID_API_RESPONSE", response.headers.get("X-Request-ID") ?? undefined, parsed.error.issues.slice(0, 3));
     }
     return parsed.data;
   } catch (error) {
@@ -95,7 +104,7 @@ export const api = {
   getResearchDebate: (id: string) => request(`/research/${id}/debate`, debateSchema),
   getResearchCitations: (id: string) => request(`/research/${id}/citations`, citationSchema),
   getForecasts: () => request("/forecasts", z.array(ForecastSchema)),
-  getForecastEvaluation: () => request("/forecasts/evaluation/summary", z.object({ resolved_count: z.number(), scored_count: z.number(), mean_brier_score: z.number().nullable(), mean_log_loss: z.number().nullable(), method: z.string() })),
+  getForecastEvaluation: () => request<ForecastEvaluation>("/forecasts/evaluation/summary", ForecastEvaluationSchema),
   resolveForecast: (id: string, input: { outcome: "occurred" | "not_occurred" | "cancelled"; resolved_at: string; stock_observation?: Record<string, unknown>; benchmark_observation?: Record<string, unknown> }) => request(`/forecasts/${id}/resolve`, ForecastSchema, { method: "POST", body: JSON.stringify(input) }),
   getPortfolios: () => request("/portfolios", z.array(PortfolioSchema)),
   createPortfolio: (name: string, starting_cash_inr: number) => request("/portfolios", PortfolioSchema, { method: "POST", body: JSON.stringify({ name, starting_cash_inr }) }),
@@ -105,6 +114,7 @@ export const api = {
   createShockTest: (scenario_type: "real_shock" | "fake_shock" | "poisoned_document") => request("/shock-tests", ShockSchema, { method: "POST", body: JSON.stringify({ scenario_type }) }),
   getShockTest: (id: string) => request(`/shock-tests/${id}`, ShockSchema),
   getHealth: () => request("/health", z.object({ status: z.string(), service: z.string(), version: z.string(), fixture_mode: z.boolean() })),
+  getProviderHealth: () => request<ProviderHealth>("/provider-health", ProviderHealthSchema),
 };
 
-export type { EvidencePassage, Forecast, Instrument, Portfolio, PriceResponse, ResearchReport, ResearchRun, RiskResult, SimulatedOrder, ShockTest, SourceDocument };
+export type { EvidencePassage, Forecast, ForecastEvaluation, Instrument, Portfolio, PriceResponse, ProviderHealth, ResearchReport, ResearchRun, RiskResult, SimulatedOrder, ShockTest, SourceDocument };

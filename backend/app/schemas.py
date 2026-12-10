@@ -193,9 +193,11 @@ class ResearchReportOut(BaseModel):
     data_quality: str
     limitations: list[str]
     agents: list[dict[str, Any]]
+    debate: list[dict[str, Any]] = Field(default_factory=list)
     judge: dict[str, Any]
     claims: list[ClaimOut]
     citations: list[SourceDocumentOut]
+    citation_receipts: list[dict[str, Any]] = Field(default_factory=list)
     structured_research: dict[str, Any] | None = None
     forecast: ForecastOut | None = None
 
@@ -250,6 +252,8 @@ class PortfolioOut(BaseModel):
     starting_cash: float
     cash: float
     nav: float
+    drawdown: float = 0.0
+    nav_history: list[dict[str, Any]] = Field(default_factory=list)
     positions: list[PositionOut]
     as_of: datetime
 
@@ -259,6 +263,7 @@ class OrderRequest(BaseModel):
     side: Literal["buy", "sell"]
     quantity: int = Field(gt=0, le=1_000_000)
     order_type: Literal["market_simulated"] = "market_simulated"
+    research_run_id: str | None = None
 
 
 class RiskResult(BaseModel):

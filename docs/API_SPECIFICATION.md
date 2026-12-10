@@ -9,7 +9,11 @@ The frontend uses `VITE_API_BASE_URL` and defaults to `/api/v1`. All successful 
 ## Health and providers
 
 - `GET /api/v1/health` — database connectivity and fixture flag.
+- `GET /api/v1/health/live` — process liveness; does not require the database.
+- `GET /api/v1/health/ready` — database readiness; returns `503` when PostgreSQL is unavailable.
 - `GET /api/v1/provider-health` — configured adapter status; `verified` is false until an operator has tested the external integration.
+
+API requests are protected by an in-process per-client rate limit (`RATE_LIMIT_PER_MINUTE`, default `240`) in addition to the reference gateway limit. A `429` response includes `Retry-After`; distributed deployments should keep the gateway limit enabled.
 
 ## Companies and market data
 
@@ -40,10 +44,10 @@ It returns `202` with `research_run_id`, status, mode, horizon, and report avail
 - `GET /api/v1/research/{id}` — status and transition message.
 - `GET /api/v1/research/{id}/report` — report after completion.
 - `GET /api/v1/research/{id}/debate` — specialist and Judge messages.
-- `GET /api/v1/research/{id}/citations` — citation validation records with source and exact passage.
+- `GET /api/v1/research/{id}/citations` — supported citation records with source and exact passage.
 - `GET /api/v1/research/{id}/evidence` — run-scoped exact evidence passages.
 
-Legacy `/api/...` routes remain for compatibility. `/api/v1/research-runs/...` remains a compatibility alias.
+The final report also includes `citation_receipts`, covering supported, unsupported, conflicting, invalid, untrusted, and cutoff-rejected agent, Judge, and formal claim assertions. Legacy `/api/...` routes remain for compatibility. `/api/v1/research-runs/...` remains a compatibility alias.
 
 ## Forecast ledger
 
@@ -53,7 +57,7 @@ Legacy `/api/...` routes remain for compatibility. `/api/v1/research-runs/...` r
 - `POST /api/v1/forecasts/{id}/resolve` — one-time resolution after `resolves_at`; accepts `occurred`, `not_occurred`, or `cancelled`, observations, and method version.
 - `GET /api/v1/forecasts/evaluation/summary` — owner-scoped count, mean Brier score, and mean log loss.
 
-Original probability, benchmark, horizon, target event, creation time, resolution status, and content hash are preserved and update-protected. Scores use the original probability.
+Original probability, benchmark, horizon, target event, creation/resolution times, ownership, source mode, resolution status, and content hash are preserved and update-protected. Scores use the immutable published probability, and only the resolver service can change resolution status.
 
 ## Paper portfolio
 
@@ -68,11 +72,11 @@ There is no real trading endpoint. Risk rules are read from active `RiskRule` ro
 ## Shock lab and evidence
 
 - `POST /api/v1/shock-tests` with `real_shock`, `fake_shock`, or `poisoned_document`.
-- `GET /api/v1/shock-tests/{id}` — persisted fixture result and checks.
+- `GET /api/v1/shock-tests/{id}` — persisted pipeline result, research-run trace, citation receipts, before/after state checks, and scenario checks.
 - `GET /api/v1/evidence/documents/{id}` — exact source metadata and passages.
 - `GET /api/v1/evidence/passages/{id}` — exact passage record.
 
 ## Authentication
 
-Set `AUTH_ENABLED=true` and `API_KEYS_JSON={"user-id":"secret"}`. Protected requests send `X-API-Key`. Local fixture mode defaults to the `local-user` identity without a key. Production should place this boundary behind TLS and a managed identity provider rather than using static keys indefinitely.
+Set `AUTH_ENABLED=true` and inject `API_KEYS_JSON={"user-id":"secret-manager-injected-value"}` from a secret manager. Protected requests send `X-API-Key`. Local fixture mode defaults to the `local-user` identity without a key. Production should place this boundary behind TLS and a managed identity provider rather than using static keys indefinitely.
 

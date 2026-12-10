@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.db import SessionLocal, verify_database_connection
-from app.main import app
+from app.main import app, settings
 from app.models import Company, Instrument, ResearchRun
 from app.services import ResearchOrchestrator, market_provider
 
@@ -23,6 +23,25 @@ def test_database_connection_and_health(client: TestClient) -> None:
     assert response.json()["database"] == "connected"
 
 
+def test_liveness_and_readiness_probes(client: TestClient) -> None:
+    live = client.get("/api/v1/health/live")
+    ready = client.get("/api/v1/health/ready")
+    assert live.status_code == 200
+    assert live.json()["status"] == "ok"
+    assert ready.status_code == 200
+    assert ready.json()["database"] == "ready"
+
+
+def test_operational_metrics_and_security_headers(client: TestClient) -> None:
+    response = client.get("/api/v1/metrics")
+    assert response.status_code == 200
+    assert response.json()["scope"] == "process"
+    assert "http.requests" in response.json()["metrics"]["counters"]
+    assert response.headers["X-Request-ID"]
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+
+
 def test_company_search_and_invalid_symbol(client: TestClient) -> None:
     response = client.get("/api/companies", params={"q": "reliance"})
     assert response.status_code == 200
@@ -37,6 +56,17 @@ def test_invalid_horizon_is_rejected_by_request_validation(client: TestClient) -
     response = client.post("/api/research", json={"stock_symbol": "RELIANCE", "benchmark": "NIFTY_50", "horizon_days": 0})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "REQUEST_VALIDATION_ERROR"
+
+
+def test_fixture_research_is_blocked_when_fixture_mode_is_disabled(client: TestClient) -> None:
+    old_fixture_mode = settings.fixture_mode
+    settings.fixture_mode = False
+    try:
+        response = client.post("/api/v1/research", json={"stock_symbol": "RELIANCE", "benchmark": "NIFTY_50", "horizon_days": 30, "mode": "fixture"})
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "FIXTURE_MODE_DISABLED"
+    finally:
+        settings.fixture_mode = old_fixture_mode
 
 
 def test_model_validation_errors_return_json_serializable_details(client: TestClient) -> None:
@@ -60,7 +90,8 @@ def test_research_creation_status_debate_and_citations(client: TestClient) -> No
 
     debate = client.get(f"/api/research/{run_id}/debate")
     assert debate.status_code == 200
-    assert {message["agent_role"] for message in debate.json()} == {"fundamentals", "market_quant", "news_integrity", "judge"}
+    assert {message["agent_role"] for message in debate.json()} == {"research", "bull", "bear", "skeptic", "bull_rebuttal", "bear_rebuttal", "judge"}
+    assert all(message["content"].get("citation_receipts") is not None for message in debate.json())
 
     citations = client.get(f"/api/research/{run_id}/citations")
     assert citations.status_code == 200
@@ -69,8 +100,18 @@ def test_research_creation_status_debate_and_citations(client: TestClient) -> No
 
     report = client.get(f"/api/research/{run_id}/report")
     assert report.status_code == 200
-    assert report.json()["forecast"] is None
-    assert "No forecast is published" in " ".join(report.json()["limitations"])
+    forecast = report.json()["forecast"]
+    assert forecast is not None
+    assert forecast["source_mode"] == "fixture-engine"
+    assert 0 <= forecast["probability"] <= 1
+    assert forecast["original_locked"] is True
+    assert forecast["probability"] == forecast["original_probability"]
+    assert forecast["benchmark"]["benchmark"] == forecast["original_benchmark"]
+    assert "synthetic" in " ".join(report.json()["limitations"])
+
+    listed_forecasts = client.get("/api/forecasts")
+    assert listed_forecasts.status_code == 200
+    assert any(item["forecast_id"] == forecast["forecast_id"] for item in listed_forecasts.json())
 
 
 def test_duplicate_research_request_is_idempotent(client: TestClient) -> None:

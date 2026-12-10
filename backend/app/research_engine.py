@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, Field
@@ -86,10 +87,11 @@ class ResearchSummary(BaseModel):
 class CitationValidator:
     """Independent, deterministic citation validation stage."""
 
-    version = "citation-validator-v1"
+    version = "citation-validator-v2"
 
-    def __init__(self, minimum_overlap_tokens: int = 2):
+    def __init__(self, minimum_overlap_tokens: int = 2, max_source_age_days: int | None = 1825):
         self.minimum_overlap_tokens = minimum_overlap_tokens
+        self.max_source_age_days = max_source_age_days
 
     def _supports_claim(self, claim_text: str, passage_text: str) -> bool:
         claim_tokens = _tokens(claim_text)
@@ -136,6 +138,16 @@ class CitationValidator:
             if passage.source_document_id != document.id:
                 issues.append(f"evidence_document_mismatch:{evidence_id}")
                 continue
+            if document.trust_status in {"untrusted", "unverified"}:
+                issues.append(f"untrusted_source:{evidence_id}")
+                continue
+            expected_hash = f"sha256:{hashlib.sha256(passage.text.encode('utf-8')).hexdigest()}"
+            if passage.text_hash and passage.text_hash != expected_hash:
+                issues.append(f"source_tampering_detected:{evidence_id}")
+                continue
+            if document.source_type in {"rumour", "social", "uploaded_document"} and document.trust_status != "fixture":
+                issues.append(f"source_not_allowed_for_claim:{evidence_id}")
+                continue
             linked_to_run = db.scalar(
                 select(ResearchRunSource.id).where(
                     ResearchRunSource.research_run_id == research_run_id,
@@ -148,8 +160,11 @@ class CitationValidator:
             if document.published_at is None or passage.source_timestamp is None:
                 issues.append(f"missing_source_date:{evidence_id}")
             if as_of is not None and document.published_at is not None:
-                if normalize_timestamp(document.published_at) > validated_at:
+                published = normalize_timestamp(document.published_at)
+                if published > validated_at:
                     issues.append(f"source_after_research_cutoff:{evidence_id}")
+                elif self.max_source_age_days is not None and published < validated_at - timedelta(days=self.max_source_age_days):
+                    issues.append(f"stale_source:{evidence_id}")
             if claim.source_date is not None and document.published_at is not None:
                 if normalize_timestamp(document.published_at) > normalize_timestamp(claim.source_date):
                     issues.append(f"source_after_claim_date:{evidence_id}")
@@ -162,7 +177,7 @@ class CitationValidator:
         if "positive" in polarities and "negative" in polarities:
             issues.append("contradictory_source_polarity")
 
-        if not run or not evidence_ids or any(issue.startswith(("evidence_not_found", "source_document_not_found", "evidence_outside", "missing_source_date", "source_after", "evidence_document_mismatch")) for issue in issues):
+        if not run or not evidence_ids or any(issue.startswith(("evidence_not_found", "source_document_not_found", "evidence_outside", "missing_source_date", "source_after", "evidence_document_mismatch", "untrusted_source", "source_tampering", "source_not_allowed", "stale_source")) for issue in issues):
             status: Literal["supported", "unsupported", "invalid", "conflicting"] = "invalid"
         elif "contradictory_source_polarity" in issues:
             status = "conflicting"

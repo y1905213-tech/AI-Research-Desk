@@ -10,26 +10,33 @@ The application currently runs with clearly labelled synthetic fixture providers
 - `frontend/` — React, TypeScript, Vite, Tailwind CSS, Recharts, Zod-validated API client.
 - `docs/` — SRS, architecture, API, database, and roadmap documents kept consistent with the implementation.
 - `.env.example` — safe configuration names only.
+- `docs/DEPLOYMENT.md` — production architecture, configuration, migrations, backups, security, deployment, and rollback runbook.
+- `docs/HEALTH_CHECKS.md` — liveness, readiness, provider, and incident interpretation.
+
+## Production deployment
+
+The repository includes production image definitions and a reference Compose deployment in `docker-compose.production.yml`. Production has not been deployed or verified from this repository; use the operator runbook in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) with a managed PostgreSQL instance, secret manager, TLS edge, approved provider credentials, and monitoring.
 
 ## Backend setup
 
 PowerShell (the backend defaults to PostgreSQL):
 
 ```powershell
+cd "C:\Users\yashwanth\OneDrive\Desktop\AI Research desk"
+Copy-Item .env.example .env -Force
+docker compose up -d postgres
+
 cd "C:\Users\yashwanth\OneDrive\Desktop\AI Research desk\backend"
+Copy-Item ..\.env.example .env -Force
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -e .
-$env:DATABASE_URL = "postgresql+psycopg://researchdesk:researchdesk@localhost:5432/researchdesk"
-$env:API_CORS_ORIGINS = "http://localhost:5173"
-$env:FIXTURE_MODE = "true"
-$env:AUTO_CREATE_SCHEMA = "false"
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-Start the local PostgreSQL service first with `docker compose up -d postgres`, use the included Windows runtime below, or point `DATABASE_URL` at an existing PostgreSQL instance. The application intentionally does not create production tables automatically; Alembic owns schema changes.
+The application intentionally does not create production tables automatically; Alembic owns schema changes. If Docker is not installed, use the included Windows runtime below or point `DATABASE_URL` at an existing PostgreSQL instance.
 
 If Docker is not installed, the included local runtime can be started with:
 
@@ -42,12 +49,25 @@ This uses the installed PostgreSQL binaries with data stored outside the project
 
 Health check: `http://localhost:8000/api/health` or `http://localhost:8000/api/v1/health`
 
+Fast Windows demo launcher, after the one-time backend/frontend dependency setup:
+
+```powershell
+cd "C:\Users\yashwanth\OneDrive\Desktop\AI Research desk"
+.\scripts\start-local.ps1
+```
+
+Use `.\scripts\start-local.ps1 -UseDocker` when Docker Desktop should provide PostgreSQL.
+
 Research API:
 
 - `POST /api/research`
 - `GET /api/research/{id}`
 - `GET /api/research/{id}/debate`
 - `GET /api/research/{id}/citations`
+- `GET /api/v1/research/{id}/evidence`
+- `GET /api/v1/forecasts/evaluation/summary`
+- `GET /api/v1/provider-health`
+- `GET /api/v1/metrics`
 
 Market data API:
 
@@ -125,7 +145,14 @@ npm run build
 npm test
 ```
 
-The backend test suite covers PostgreSQL-compatible connection/session wiring through an isolated SQLite test database, health/search, invalid symbols and horizons, research status/orchestration, durable jobs, debate/citation retrieval, idempotency, safe failure transitions, evidence isolation, forecast scoring and immutability, owner authentication, portfolio risk rules, shock tests, and provider boundaries. The frontend API client validates response shapes with Zod and handles timeout, network, HTTP, empty, and invalid-response states.
+The backend test suite covers PostgreSQL-compatible connection/session wiring through an isolated SQLite test database, health/search, invalid symbols and horizons, research status/orchestration, durable jobs, explicit debate stages, citation receipts, idempotency, safe failure transitions, evidence isolation, forecast scoring and immutability, owner authentication, portfolio risk rules, shock tests, security headers, metrics, and provider boundaries. The frontend API client validates response shapes with Zod and handles timeout, network, HTTP, request IDs, structured error details, empty, and invalid-response states.
+
+Browser workflow verification:
+
+```powershell
+npx playwright install chromium
+npm run test:e2e
+```
 
 ## Current limitations
 
@@ -134,5 +161,6 @@ The backend test suite covers PostgreSQL-compatible connection/session wiring th
 - The optional Upstox adapter is not verified against a user account in this environment. Review provider API terms, exchange entitlements, rate limits, and permitted use before production use.
 - Tests use in-memory SQLite only for isolation; runtime configuration defaults to PostgreSQL.
 - Agent outputs are deterministic fixture outputs, not live model calls.
-- Mock research stores fixture-only source/citation records and deliberately withholds a real forecast.
+- The browser test uses controlled API responses for the React interaction contract; backend and PostgreSQL behavior are verified separately.
+- Mock research stores fixture-only source/citation records and may publish a clearly labelled synthetic forecast when validated evidence clears the confidence gate; it never claims to be a live market prediction.
 - The local PostgreSQL runtime and Alembic migrations have been exercised successfully on Windows. Production deployments still require managed PostgreSQL, backups, monitoring, and a restore drill.

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db import Base, SessionLocal
+from app import main as main_module
 from app.main import app
 from app.models import Company, Forecast, Instrument, MarketObservation, MarketSnapshot, ResearchJob, RiskRule
 from app.services import research_job_service, seed_db
@@ -31,6 +33,73 @@ def test_research_creation_persists_and_completes_durable_job(client: TestClient
         assert job is not None
         assert job.status == "completed"
         assert job.attempts == 1
+
+
+def test_complete_research_to_risk_and_shock_workflow(client: TestClient) -> None:
+    search = client.get("/api/v1/companies", params={"q": "RELIANCE"})
+    assert search.status_code == 200
+    instrument = search.json()["items"][0]
+    instrument_id = instrument["instrument_id"]
+
+    market = client.get(f"/api/v1/market/{instrument_id}/history")
+    sources = client.get(f"/api/v1/companies/{instrument_id}/sources")
+    assert market.status_code == 200 and market.json()["snapshots"]
+    assert sources.status_code == 200 and sources.json() == []
+
+    created = client.post(
+        "/api/v1/research",
+        json={
+            "stock_symbol": instrument["symbol"],
+            "benchmark": "NIFTY_50",
+            "horizon_days": 30,
+            "idempotency_key": f"full-workflow-{uuid4()}",
+        },
+    )
+    assert created.status_code == 202
+    run_id = created.json()["research_run_id"]
+    status = client.get(f"/api/v1/research/{run_id}")
+    report = client.get(f"/api/v1/research/{run_id}/report")
+    debate = client.get(f"/api/v1/research/{run_id}/debate")
+    citations = client.get(f"/api/v1/research/{run_id}/citations")
+    evidence = client.get(f"/api/v1/research/{run_id}/evidence")
+    assert status.status_code == 200 and status.json()["status"] == "completed"
+    assert report.status_code == 200 and report.json()["forecast"] is not None
+    assert report.json()["structured_research"]["market_snapshot"]
+    assert report.json()["citation_receipts"]
+    assert debate.status_code == 200 and {item["agent_role"] for item in debate.json()} == {"research", "bull", "bear", "skeptic", "bull_rebuttal", "bear_rebuttal", "judge"}
+    assert citations.status_code == 200 and citations.json()
+    assert evidence.status_code == 200 and evidence.json()
+
+    forecast_id = report.json()["forecast"]["forecast_id"]
+    history = client.get("/api/v1/forecasts")
+    assert history.status_code == 200
+    stored_forecast = next(item for item in history.json() if item["forecast_id"] == forecast_id)
+    assert stored_forecast["original_locked"] is True
+
+    portfolio = client.post("/api/v1/portfolios", json={"name": f"Workflow {uuid4()}", "starting_cash_inr": 100000})
+    assert portfolio.status_code == 201
+    portfolio_id = portfolio.json()["portfolio_id"]
+    allowed = client.post(
+        f"/api/v1/portfolios/{portfolio_id}/orders/preview",
+        json={"instrument_id": instrument_id, "side": "buy", "quantity": 1},
+    )
+    rejected = client.post(
+        f"/api/v1/portfolios/{portfolio_id}/orders/preview",
+        json={"instrument_id": instrument_id, "side": "buy", "quantity": 100000},
+    )
+    assert allowed.status_code == 200 and allowed.json()["allowed"] is True
+    assert rejected.status_code == 200 and rejected.json()["allowed"] is False
+    order = client.post(
+        f"/api/v1/portfolios/{portfolio_id}/orders",
+        json={"instrument_id": instrument_id, "side": "buy", "quantity": 1},
+    )
+    assert order.status_code == 201
+    assert client.get(f"/api/v1/portfolios/{portfolio_id}").status_code == 200
+
+    for scenario in ("real_shock", "fake_shock", "poisoned_document"):
+        shock = client.post("/api/v1/shock-tests", json={"scenario_type": scenario})
+        assert shock.status_code == 201 and shock.json()["pass_status"] is True
+        assert client.get(f"/api/v1/shock-tests/{shock.json()['test_id']}").status_code == 200
 
 
 def test_durable_worker_processes_a_queued_job(client: TestClient) -> None:
@@ -93,6 +162,18 @@ def test_forecast_resolution_scores_original_probability_and_records_audit(clien
             db.commit()
         db.rollback()
         assert db.get(Forecast, forecast_id).original_probability == original_probability
+        for field_name, value in {
+            "probability": 0.1,
+            "benchmark": "SENSEX",
+            "horizon_days": 7,
+            "target_event": "mutated after publication",
+            "resolves_at": datetime(2026, 3, 1, tzinfo=timezone.utc),
+        }.items():
+            forecast = db.get(Forecast, forecast_id)
+            setattr(forecast, field_name, value)
+            with pytest.raises(ValueError, match="Immutable forecast field"):
+                db.commit()
+            db.rollback()
 
 
 def test_authentication_and_owner_scope_can_be_enabled(client: TestClient) -> None:
@@ -180,3 +261,16 @@ def test_market_shock_scenarios_keep_automatic_actions_disabled(client: TestClie
     result = response.json()["result"]
     assert response.json()["pass_status"] is True
     assert result["automatic_portfolio_action"] is False
+
+
+def test_shock_failure_is_persisted_as_failed_instead_of_prepassed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_pipeline(*_args, **_kwargs):
+        raise RuntimeError("simulated pipeline failure")
+
+    monkeypatch.setattr(main_module, "complete_shock", fail_pipeline)
+    response = client.post("/api/shock-tests", json={"scenario_type": "fake_shock"})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "failed"
+    assert body["pass_status"] is False
+    assert body["result"]["error_code"] == "SHOCK_EXECUTION_FAILED"

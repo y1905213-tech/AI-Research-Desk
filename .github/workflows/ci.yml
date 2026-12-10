@@ -26,6 +26,39 @@ jobs:
         # itself is local and is intentionally not published on PyPI.
         run: python -m pip install pip-audit && pip-audit . --progress-spinner off
 
+  backend-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: researchdesk
+          POSTGRES_PASSWORD: researchdesk
+          POSTGRES_DB: researchdesk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U researchdesk -d researchdesk"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend
+        run: python -m pip install --upgrade pip && pip install -e .
+      - name: Run backend tests against PostgreSQL
+        env:
+          DATABASE_URL: postgresql+psycopg://researchdesk:researchdesk@localhost:5432/researchdesk
+          AUTO_CREATE_SCHEMA: "true"
+          FIXTURE_MODE: "true"
+        run: pytest -q
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -44,5 +77,20 @@ jobs:
         run: npm test -- --run
       - name: Build frontend
         run: npm run build
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: Run browser workflow
+        run: npm run test:e2e
       - name: Audit JavaScript dependencies
         run: npm audit --audit-level=high
+
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build -t ai-research-desk/backend:ci ./backend
+      - name: Build frontend image
+        run: docker build --build-arg VITE_API_BASE_URL=/api/v1 -t ai-research-desk/frontend:ci ./frontend
+      - name: Validate production Compose configuration
+        run: cp .env.production.example .env.production && docker compose --env-file .env.production -f docker-compose.production.yml config >/dev/null && rm .env.production

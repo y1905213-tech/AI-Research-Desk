@@ -1,12 +1,31 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from sqlalchemy import JSON, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, event, inspect
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
+
+
+_forecast_resolution_update_allowed: ContextVar[bool] = ContextVar(
+    "forecast_resolution_update_allowed",
+    default=False,
+)
+
+
+@contextmanager
+def allow_forecast_resolution_update() -> Iterator[None]:
+    """Authorize the resolver service to change only resolution status."""
+
+    token = _forecast_resolution_update_allowed.set(True)
+    try:
+        yield
+    finally:
+        _forecast_resolution_update_allowed.reset(token)
 
 
 def utc_now() -> datetime:
@@ -341,20 +360,37 @@ class ForecastAuditEvent(TimestampMixin, Base):
 
 @event.listens_for(Forecast, "before_update")
 def prevent_forecast_original_mutation(_mapper: Any, _connection: Any, target: Forecast) -> None:
-    """Keep the original forecast definition append-only after insertion."""
+    """Keep the published forecast contract append-only after insertion.
+
+    The duplicated ``original_*`` columns are an audit receipt, not a loophole
+    for mutating the public contract.  Resolution is the only permitted update
+    and is explicitly authorized by the resolver service.
+    """
 
     state = inspect(target)
     for field_name in (
+        "owner_user_id",
+        "research_run_id",
+        "company_id",
+        "benchmark",
+        "horizon_days",
+        "probability",
+        "target_event",
+        "created_at_original",
+        "resolves_at",
+        "source_mode",
         "original_probability",
         "original_benchmark",
         "original_horizon_days",
         "original_target_event",
         "original_resolution_status",
         "original_content_hash",
-        "created_at_original",
     ):
         if state.attrs[field_name].history.has_changes():
             raise ValueError(f"Immutable forecast field cannot be changed: {field_name}")
+
+    if state.attrs["resolution_status"].history.has_changes() and not _forecast_resolution_update_allowed.get():
+        raise ValueError("Immutable forecast field cannot be changed: resolution_status")
 
 
 class Portfolio(TimestampMixin, Base):
@@ -370,6 +406,11 @@ class Portfolio(TimestampMixin, Base):
 
     positions: Mapped[list[PortfolioPosition]] = relationship(back_populates="portfolio", cascade="all, delete-orphan")
     transactions: Mapped[list[PortfolioTransaction]] = relationship(back_populates="portfolio", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        CheckConstraint("starting_cash > 0", name="ck_portfolio_starting_cash_positive"),
+        CheckConstraint("cash >= 0", name="ck_portfolio_cash_non_negative"),
+    )
 
 
 class PortfolioPosition(TimestampMixin, Base):
@@ -412,6 +453,32 @@ class RiskRule(TimestampMixin, Base):
     limit_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     unit: Mapped[str | None] = mapped_column(String(40), nullable=True)
     active: Mapped[bool] = mapped_column(default=True)
+
+
+class RiskAuditEvent(TimestampMixin, Base):
+    __tablename__ = "risk_audit_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    owner_user_id: Mapped[str] = mapped_column(String(80), index=True)
+    portfolio_id: Mapped[str | None] = mapped_column(ForeignKey("portfolios.id", ondelete="SET NULL"), nullable=True, index=True)
+    instrument_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    decision: Mapped[str] = mapped_column(String(20))
+    rule_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    message: Mapped[str] = mapped_column(Text)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    __table_args__ = (Index("ix_risk_audit_events_portfolio_created", "portfolio_id", "created_at"),)
+
+
+class PortfolioNavSnapshot(TimestampMixin, Base):
+    __tablename__ = "portfolio_nav_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    portfolio_id: Mapped[str] = mapped_column(ForeignKey("portfolios.id", ondelete="CASCADE"), index=True)
+    nav: Mapped[float] = mapped_column(Float)
+    cash: Mapped[float] = mapped_column(Float)
+    drawdown: Mapped[float] = mapped_column(Float, default=0.0)
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class ShockTest(TimestampMixin, Base):

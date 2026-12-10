@@ -1,0 +1,46 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend
+        run: python -m pip install --upgrade pip && pip install -e .
+      - name: Run backend tests
+        run: pytest -q
+      - name: Validate Alembic migrations offline
+        run: alembic upgrade head --sql >/dev/null
+      - name: Audit Python dependencies
+        run: python -m pip install pip-audit && pip-audit --progress-spinner off
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend
+        run: npm ci
+      - name: Run frontend tests
+        run: npm test -- --run
+      - name: Build frontend
+        run: npm run build
+      - name: Audit JavaScript dependencies
+        run: npm audit --audit-level=high

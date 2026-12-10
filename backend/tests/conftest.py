@@ -8,6 +8,7 @@ import pytest
 
 from app import models  # noqa: F401
 from app.db import Base, engine
+from app.services import seed_db
 
 
 @pytest.fixture(autouse=True)
@@ -20,3 +21,11 @@ def isolate_database() -> None:
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
+    # Load the same parent rows used by the local fixture application before
+    # tests insert snapshots, observations, or research records. PostgreSQL
+    # enforces these foreign keys strictly; seeding here keeps the test
+    # database deterministic and prevents order-dependent failures.
+    from app.db import SessionLocal
+
+    with SessionLocal() as db:
+        seed_db(db)
